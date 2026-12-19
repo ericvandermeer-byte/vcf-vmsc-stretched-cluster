@@ -1,0 +1,8 @@
+# your own config (holds your environment details) - only the example goes in the repo
+vmsc-config.psd1
+*.psd1
+!vmsc-config.example.psd1
+# output: logs, backups, reports
+vmsc-output/
+*.log
+*.csv

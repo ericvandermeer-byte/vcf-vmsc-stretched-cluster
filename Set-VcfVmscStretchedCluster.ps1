@@ -148,33 +148,33 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $Stamp   = '{0:yyyyMMdd-HHmmss}' -f (Get-Date)
 $LogFile = Join-Path $OutputDir "$ClusterName-$Mode-$Stamp.log"
 $Report  = [System.Collections.Generic.List[object]]::new()
-function Write-Log($msg, $color = 'Gray') {
+function Write-VmscLog($msg, $color = 'Gray') {
     $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $msg
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
     Write-Host $line -ForegroundColor $color
 }
 function Step($what) {
     switch ($Mode) {
-        'Apply'    { Write-Log "  APPLY  $what" 'Cyan' }
-        'Rollback' { Write-Log "  UNDO   $what" 'Cyan' }
-        default    { Write-Log "  PLAN   $what" 'Yellow' }
+        'Apply'    { Write-VmscLog "  APPLY  $what" 'Cyan' }
+        'Rollback' { Write-VmscLog "  UNDO   $what" 'Cyan' }
+        default    { Write-VmscLog "  PLAN   $what" 'Yellow' }
     }
 }
 function Check($kbItem, $ok, $detail) {
     $s = if ($ok -eq $true) { 'OK' } elseif ($ok -eq $false) { 'FAIL' } else { 'INFO' }
     $Report.Add([pscustomobject]@{ KbItem = $kbItem; Status = $s; Detail = "$detail" })
-    Write-Log ("  {0,-5} {1,-44} {2}" -f $s, $kbItem, $detail) $(switch ($s) { 'OK' {'Green'} 'FAIL' {'Red'} default {'Gray'} })
+    Write-VmscLog ("  {0,-5} {1,-44} {2}" -f $s, $kbItem, $detail) $(switch ($s) { 'OK' {'Green'} 'FAIL' {'Red'} default {'Gray'} })
 }
 $Doing = $Mode -in 'Apply','Rollback'
 
 # ---------- connect ----------
 foreach ($i in 1..3) { try { Import-Module VMware.VimAutomation.Core -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null; break } catch { if ($i -eq 3) { throw }; Start-Sleep 2 } }
 Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -DefaultVIServerMode Single -Scope Session -Confirm:$false | Out-Null
-if ($global:DefaultVIServers) { Disconnect-VIServer -Server * -Force -Confirm:$false -ErrorAction SilentlyContinue }
+if ($DefaultVIServers) { Disconnect-VIServer -Server * -Force -Confirm:$false -ErrorAction SilentlyContinue }
 $cred = Get-Credential -Message "vCenter $vCenter$(if ($SddcManager) { " and SDDC Manager $SddcManager" })"
 $vc = Connect-VIServer -Server $vCenter -Credential $cred -WarningAction SilentlyContinue
 $cl = Get-Cluster -Name $ClusterName
-Write-Log "===== Set-VcfVmscStretchedCluster  cluster=$ClusterName  mode=$Mode  (KB 417356 + design: $DesignSource) =====" 'Cyan'
+Write-VmscLog "===== Set-VcfVmscStretchedCluster  cluster=$ClusterName  mode=$Mode  (KB 417356 + design: $DesignSource) =====" 'Cyan'
 
 function Get-ClusterView { Get-View $cl.Id -Property ConfigurationEx, Name }
 function Get-Name($moref) { if ($moref) { (Get-View $moref -Property Name).Name } }
@@ -200,7 +200,7 @@ function Save-Backup {
     }
     $f = Join-Path $OutputDir "backup-$ClusterName-$Stamp.json"
     $b | ConvertTo-Json -Depth 8 | Set-Content $f -Encoding UTF8
-    Write-Log "Backup: $f" 'Green'
+    Write-VmscLog "Backup: $f" 'Green'
 }
 
 # =====================================================================
@@ -211,7 +211,7 @@ if ($Mode -eq 'Rollback') {
     Save-Backup
     $b = Get-Content $RollbackFile -Raw | ConvertFrom-Json
     $names = $b.Names
-    Write-Log "Restoring from $RollbackFile (taken $($b.TakenAt))" 'Cyan'
+    Write-VmscLog "Restoring from $RollbackFile (taken $($b.TakenAt))" 'Cyan'
     $hadGroups = @($b.Groups.Name); $hadRules = @($b.Rules.Name)
     foreach ($r in @($names.RuleMgmt, $names.RuleVsp)) {
         if ($r -in $hadRules) { continue }
@@ -273,14 +273,14 @@ if ($Mode -eq 'Rollback') {
     Step 'restore DRS + HA settings from backup'
     $t = $cv.ReconfigureComputeResource_Task($spec, $true)
     Wait-Task -Task (Get-Task -Id "Task-$($t.Value)") | Out-Null
-    Write-Log 'Rollback done.' 'Green'
-    Write-Log "Log: $LogFile"; Disconnect-VIServer -Server $vc -Confirm:$false; return
+    Write-VmscLog 'Rollback done.' 'Green'
+    Write-VmscLog "Log: $LogFile"; Disconnect-VIServer -Server $vc -Confirm:$false; return
 }
 
 # =====================================================================
 # DISCOVERY
 # =====================================================================
-Write-Log '----- Hosts per site -----' 'Cyan'
+Write-VmscLog '----- Hosts per site -----' 'Cyan'
 $hosts = @(Get-VMHost -Location $cl | Sort-Object Name)
 function Resolve-HostList($list) { foreach ($hn in $list) { $h = $hosts | Where-Object { $_.Name -eq $hn -or $_.Name -like "$hn.*" }; if (-not $h) { throw "host '$hn' not found in $ClusterName" }; $h } }
 if ($Az1Hosts -and $Az2Hosts) {
@@ -304,12 +304,12 @@ if ($Az1Hosts -and $Az2Hosts) {
     $site2 = @($assign | Where-Object { $_.Tag.Name -eq $SecondarySite } | ForEach-Object { $_.Entity })
     if (-not $site1 -or -not $site2) { throw "No hosts tagged $AzTagCategory/$PrimarySite and /$SecondarySite. Tag them, or use -Az1Hosts/-Az2Hosts (with -SetHostTags to create the tags)." }
 }
-Write-Log "  source : $src"
-Write-Log "  $PrimarySite (primary)  : $($site1.Name -join ', ')"
-Write-Log "  $SecondarySite (secondary): $($site2.Name -join ', ')"
+Write-VmscLog "  source : $src"
+Write-VmscLog "  $PrimarySite (primary)  : $($site1.Name -join ', ')"
+Write-VmscLog "  $SecondarySite (secondary): $($site2.Name -join ', ')"
 $untagged = @($hosts | Where-Object { $_.Name -notin @($site1.Name + $site2.Name) })
 
-Write-Log '----- VMs (dynamic) -----' 'Cyan'
+Write-VmscLog '----- VMs (dynamic) -----' 'Cyan'
 $allVms = @(Get-VM -Location $cl | Sort-Object Name)
 $excluded = @($allVms | Where-Object { $vmNm = $_.Name; $ExcludeVmPatterns | Where-Object { $vmNm -like $_ } })
 $cand = @($allVms | Where-Object { $_.Name -notin $excluded.Name })
@@ -337,14 +337,14 @@ if ($SddcManager) {
             foreach ($ec in (& $get '/v1/edge-clusters')) { foreach ($node in @($ec.edgeNodes)) {
                 $en = "$(if ($node.hostName) { $node.hostName } else { $node.fqdn })".ToLower()
                 if ($en) { $fq[$en] = 'NsxEdge' } } }
-        } catch { Write-Log "  edge clusters not read from SDDC Manager ($($_.Exception.Message)) - using name patterns" 'Yellow' }
+        } catch { Write-VmscLog "  edge clusters not read from SDDC Manager ($($_.Exception.Message)) - using name patterns" 'Yellow' }
         foreach ($vm in $mgmt) {
             $gh = "$($vm.ExtensionData.Guest.HostName)".ToLower()
             $hit = $fq.Keys | Where-Object { $_ -eq $gh -or $_.Split('.')[0] -eq $vm.Name.ToLower() -or $_.Split('.')[0] -eq $gh.Split('.')[0] } | Select-Object -First 1
             if ($hit) { $roleOf[$vm.Name] = $fq[$hit] }
         }
-        Write-Log "  roles from SDDC Manager: $($roleOf.Count) VM(s) recognised" 'Green'
-    } catch { Write-Log "  SDDC Manager role discovery failed ($($_.Exception.Message)) - using name patterns" 'Yellow' }
+        Write-VmscLog "  roles from SDDC Manager: $($roleOf.Count) VM(s) recognised" 'Green'
+    } catch { Write-VmscLog "  SDDC Manager role discovery failed ($($_.Exception.Message)) - using name patterns" 'Yellow' }
 }
 foreach ($vm in $mgmt) {
     if ($roleOf.ContainsKey($vm.Name)) { continue }
@@ -352,10 +352,10 @@ foreach ($vm in $mgmt) {
         if ($RolePatterns[$r] | Where-Object { $vm.Name -like $_ }) { $roleOf[$vm.Name] = $r; break }
     }
 }
-foreach ($vm in $mgmt) { Write-Log ("  mgmt : {0,-34} role {1}" -f $vm.Name, $(if ($roleOf[$vm.Name]) { $roleOf[$vm.Name] } else { 'Other' })) }
-foreach ($vm in $vsp)  { Write-Log ("  vsp  : {0,-34} (managed by Kubernetes / VCF Management Services)" -f $vm.Name) }
-foreach ($vm in $excluded) { Write-Log "  excl : $($vm.Name)" }
-if ($vsp.Count -gt $site1.Count) { Write-Log "  NOTE: $($vsp.Count) VSP nodes vs $($site1.Count) hosts in $PrimarySite. With host anti-affinity between those nodes, DRS keeps some on $SecondarySite (should-rule, expected)." 'Yellow' }
+foreach ($vm in $mgmt) { Write-VmscLog ("  mgmt : {0,-34} role {1}" -f $vm.Name, $(if ($roleOf[$vm.Name]) { $roleOf[$vm.Name] } else { 'Other' })) }
+foreach ($vm in $vsp)  { Write-VmscLog ("  vsp  : {0,-34} (managed by Kubernetes / VCF Management Services)" -f $vm.Name) }
+foreach ($vm in $excluded) { Write-VmscLog "  excl : $($vm.Name)" }
+if ($vsp.Count -gt $site1.Count) { Write-VmscLog "  NOTE: $($vsp.Count) VSP nodes vs $($site1.Count) hosts in $PrimarySite. With host anti-affinity between those nodes, DRS keeps some on $SecondarySite (should-rule, expected)." 'Yellow' }
 
 # desired VM-VM anti-affinity sets: NSX managers (VCF) + design rules
 $aaWanted = [ordered]@{}
@@ -364,7 +364,7 @@ if ($nsxVms.Count -ge 2) { $aaWanted['nsx-managers'] = [pscustomobject]@{ Vms = 
 foreach ($k in $AntiAffinity.Keys) {
     $pats = @($AntiAffinity[$k]); $vms = @($cand | Where-Object { $vmNm = $_.Name; $pats | Where-Object { $vmNm -like $_ } })
     if ($vms.Count -ge 2) { $aaWanted[$k] = [pscustomobject]@{ Vms = $vms; Design = $true } }
-    else { Write-Log "  anti-affinity '$k': $($vms.Count) VM(s) match $($pats -join ', ') - needs 2 or more, skipped" 'Yellow' }
+    else { Write-VmscLog "  anti-affinity '$k': $($vms.Count) VM(s) match $($pats -join ', ') - needs 2 or more, skipped" 'Yellow' }
 }
 $vmNameById = @{}; foreach ($v in $allVms) { $vmNameById[$v.Id] = $v.Name }
 $existingAa = @(Get-DrsRule -Cluster $cl -Type VMAntiAffinity -ErrorAction SilentlyContinue | ForEach-Object {
@@ -372,7 +372,7 @@ $existingAa = @(Get-DrsRule -Cluster $cl -Type VMAntiAffinity -ErrorAction Silen
 function Find-AaCover([string[]]$want) {
     foreach ($r in $existingAa) { if ($r.Enabled -and -not ($want | Where-Object { $_ -notin $r.VmNames })) { return $r } }
 }
-foreach ($k in $aaWanted.Keys) { Write-Log ("  anti-affinity {0,-16} {1}{2}" -f $k, ($aaWanted[$k].Vms.Name -join ', '), (Get-DesignTag $aaWanted[$k].Design)) }
+foreach ($k in $aaWanted.Keys) { Write-VmscLog ("  anti-affinity {0,-16} {1}{2}" -f $k, ($aaWanted[$k].Vms.Name -join ', '), (Get-DesignTag $aaWanted[$k].Design)) }
 
 $cv = Get-ClusterView; $c = $cv.ConfigurationEx; $das = $c.DasConfig; $drs = $c.DrsConfig
 
@@ -380,7 +380,7 @@ $cv = Get-ClusterView; $c = $cv.ConfigurationEx; $das = $c.DasConfig; $drs = $c.
 # REPORT
 # =====================================================================
 if ($Mode -eq 'Report') {
-    Write-Log '----- KB 417356 audit -----' 'Cyan'
+    Write-VmscLog '----- KB 417356 audit -----' 'Cyan'
     $grp = { param($gName) $c.Group | Where-Object { $_ -and $_.Name -eq $gName } }
     Check 'Hosts split over two sites' ($site1.Count -gt 0 -and $site2.Count -gt 0 -and -not $untagged) "$PrimarySite $($site1.Count), $SecondarySite $($site2.Count)$(if ($untagged) { ", not assigned: $($untagged.Name -join ', ')" })"
     Check 'DRS: fully automated' ($drs.Enabled -and "$($drs.DefaultVmBehavior)" -eq 'fullyAutomated') "$($drs.Enabled) / $($drs.DefaultVmBehavior)"
@@ -437,9 +437,9 @@ if ($Mode -eq 'Report') {
 if ($Mode -in 'Plan','Apply') {
     if ($Mode -eq 'Apply') { Save-Backup }
 
-    Write-Log '----- DRS groups -----' 'Cyan'
+    Write-VmscLog '----- DRS groups -----' 'Cyan'
     function Sync-Group($name, [switch]$IsHost, $members) {
-        if (-not $members) { Write-Log "  skip ${name}: no members"; return }
+        if (-not $members) { Write-VmscLog "  skip ${name}: no members"; return }
         $g = Get-DrsClusterGroup -Cluster $cl -Name $name -ErrorAction SilentlyContinue
         if (-not $g) {
             Step "create $(if ($IsHost) {'host'} else {'VM'}) group $name ($($members.Count))"
@@ -448,7 +448,7 @@ if ($Mode -in 'Plan','Apply') {
         }
         $cur = @($g.Member | ForEach-Object { $_.Name })
         $add = @($members | Where-Object { $_.Name -notin $cur }); $rem = @($g.Member | Where-Object { $_.Name -notin $members.Name })
-        if (-not $add -and -not $rem) { Write-Log "  ok     $name"; return }
+        if (-not $add -and -not $rem) { Write-VmscLog "  ok     $name"; return }
         if ($add) { Step "add to ${name}: $($add.Name -join ', ')"; if ($Doing) { if ($IsHost) { Set-DrsClusterGroup -DrsClusterGroup $g -Add -VMHost $add | Out-Null } else { Set-DrsClusterGroup -DrsClusterGroup $g -Add -VM $add | Out-Null } } }
         if ($rem) { Step "remove from ${name}: $($rem.Name -join ', ')"; if ($Doing) { $g = Get-DrsClusterGroup -Cluster $cl -Name $name; if ($IsHost) { Set-DrsClusterGroup -DrsClusterGroup $g -Remove -VMHost $rem | Out-Null } else { Set-DrsClusterGroup -DrsClusterGroup $g -Remove -VM $rem | Out-Null } } }
     }
@@ -457,10 +457,10 @@ if ($Mode -in 'Plan','Apply') {
     Sync-Group $N.VmgMgmt $mgmt
     Sync-Group $N.VmgVsp  $vsp
 
-    Write-Log "----- VM/Host rules (should run on $PrimarySite) -----" 'Cyan'
+    Write-VmscLog "----- VM/Host rules (should run on $PrimarySite) -----" 'Cyan'
     function Sync-Rule($name, $vmg, $hg) {
         $r = Get-DrsVMHostRule -Cluster $cl -Name $name -ErrorAction SilentlyContinue
-        if ($r -and $r.Type -eq 'ShouldRunOn' -and $r.Enabled -and $r.VMGroup.Name -eq $vmg -and $r.VMHostGroup.Name -eq $hg) { Write-Log "  ok     $name"; return }
+        if ($r -and $r.Type -eq 'ShouldRunOn' -and $r.Enabled -and $r.VMGroup.Name -eq $vmg -and $r.VMHostGroup.Name -eq $hg) { Write-VmscLog "  ok     $name"; return }
         if ($r) { Step "update $name"; if ($Doing) { Set-DrsVMHostRule -Rule $r -Type ShouldRunOn -Enabled $true -VMGroup (Get-DrsClusterGroup -Cluster $cl -Name $vmg) -VMHostGroup (Get-DrsClusterGroup -Cluster $cl -Name $hg) | Out-Null }; return }
         Step "create ${name}: $vmg SHOULD run on $hg"
         if ($Doing) { New-DrsVMHostRule -Cluster $cl -Name $name -VMGroup (Get-DrsClusterGroup -Cluster $cl -Name $vmg) -VMHostGroup (Get-DrsClusterGroup -Cluster $cl -Name $hg) -Type ShouldRunOn -Enabled $true | Out-Null }
@@ -468,17 +468,17 @@ if ($Mode -in 'Plan','Apply') {
     if ($mgmt) { Sync-Rule $N.RuleMgmt $N.VmgMgmt $N.HgPrimary }
     if ($vsp)  { Sync-Rule $N.RuleVsp  $N.VmgVsp  $N.HgPrimary }
 
-    Write-Log '----- VM-VM anti-affinity -----' 'Cyan'
+    Write-VmscLog '----- VM-VM anti-affinity -----' 'Cyan'
     foreach ($k in $aaWanted.Keys) {
         $want = $aaWanted[$k].Vms; $rn = "$NamePrefix-aa-$k"
         $cov = Find-AaCover @($want.Name)
-        if ($cov) { Write-Log "  ok     $k separated by rule $($cov.Name)"; continue }
+        if ($cov) { Write-VmscLog "  ok     $k separated by rule $($cov.Name)"; continue }
         $own = $existingAa | Where-Object Name -eq $rn
         if ($own) { Step "update $rn : $($want.Name -join ', ')$(Get-DesignTag $aaWanted[$k].Design)"; if ($Doing) { Set-DrsRule -Rule $own.Rule -VM $want -Enabled $true | Out-Null } }
         else      { Step "create $rn : separate $($want.Name -join ', ')$(Get-DesignTag $aaWanted[$k].Design)"; if ($Doing) { New-DrsRule -Cluster $cl -Name $rn -KeepTogether $false -VM $want -Enabled $true | Out-Null } }
     }
 
-    Write-Log "----- vSphere DRS + HA (KB 417356, design: $DesignSource) -----" 'Cyan'
+    Write-VmscLog "----- vSphere DRS + HA (KB 417356, design: $DesignSource) -----" 'Cyan'
     $spec = New-Object VMware.Vim.ClusterConfigSpecEx
     $spec.DrsConfig = New-Object VMware.Vim.ClusterDrsConfigInfo
     $spec.DrsConfig.Enabled = $true; $spec.DrsConfig.DefaultVmBehavior = 'fullyAutomated'; $spec.DrsConfig.VmotionRate = 3
@@ -488,7 +488,7 @@ if ($Mode -in 'Plan','Apply') {
     $ac = New-Object VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy
     $ac.CpuFailoverResourcesPercent = 50; $ac.MemoryFailoverResourcesPercent = 50; $ac.AutoComputePercentages = $false
     $ac.FailoverLevel = 1; $ac.ResourceReductionToToleratePercent = 100
-    try { $ac.PMemAdmissionControlEnabled = $false } catch { }
+    try { $ac.PMemAdmissionControlEnabled = $false } catch { Write-Verbose 'PMem admission control not available on this vSphere API version' }
     $spec.DasConfig.AdmissionControlPolicy = $ac
     $spec.DasConfig.DefaultVmSettings = New-Object VMware.Vim.ClusterDasVmSettings
     $spec.DasConfig.DefaultVmSettings.IsolationResponse = 'powerOff'
@@ -515,7 +515,7 @@ if ($Mode -in 'Plan','Apply') {
         $spec.DasConfig.Option = @(@($opts) + (New-Object VMware.Vim.OptionValue -Property @{ Key = 'das.usedefaultisolationaddress'; Value = 'false' }))
         $desc = for ($i = 0; $i -lt $iso.Count; $i++) { "das.isolationaddress$i $($iso[$i]) ($($isoSite[$i]))" }
         Step "HA : $($desc -join ', '), das.usedefaultisolationaddress false"
-    } else { Write-Log '  skip   isolation addresses: give -IsolationAddressAz1/-IsolationAddressAz2 (a site-local IP per site, not a gateway shared between sites)' 'Yellow' }
+    } else { Write-VmscLog '  skip   isolation addresses: give -IsolationAddressAz1/-IsolationAddressAz2 (a site-local IP per site, not a gateway shared between sites)' 'Yellow' }
 
     $vmSpecs = foreach ($vm in @($mgmt + $vsp)) {
         $role = if ($vm.Name -in $vsp.Name) { 'Vsp' } elseif ($roleOf[$vm.Name]) { $roleOf[$vm.Name] } else { 'Other' }
@@ -533,19 +533,19 @@ if ($Mode -in 'Plan','Apply') {
     if ($Doing) {
         $t = $cv.ReconfigureComputeResource_Task($spec, $true)
         Wait-Task -Task (Get-Task -Id "Task-$($t.Value)") | Out-Null
-        Write-Log '  DRS/HA configuration applied' 'Green'
+        Write-VmscLog '  DRS/HA configuration applied' 'Green'
     }
 }
 
 # =====================================================================
 # CONSTRAINTS (all modes except Rollback): SIOC + latency
 # =====================================================================
-Write-Log '----- Constraints: Storage I/O Control, host latency -----' 'Cyan'
+Write-VmscLog '----- Constraints: Storage I/O Control, host latency -----' 'Cyan'
 $dsList = if ($VmscDatastores) { @(Get-Datastore -Name $VmscDatastores) } else { @(Get-Datastore -RelatedObject $cl | Where-Object { $_.ExtensionData.Summary.MultipleHostAccess }) }
 foreach ($ds in $dsList) {
     if ($Mode -eq 'Report') { Check "SIOC off on vMSC datastore $($ds.Name)" (-not $ds.StorageIOControlEnabled) "SIOC enabled: $($ds.StorageIOControlEnabled)" }
     elseif ($ds.StorageIOControlEnabled) { Step "disable Storage I/O Control on $($ds.Name)"; if ($Doing) { Set-Datastore -Datastore $ds -StorageIOControlEnabled $false | Out-Null } }
-    else { Write-Log "  ok     SIOC disabled on $($ds.Name)" }
+    else { Write-VmscLog "  ok     SIOC disabled on $($ds.Name)" }
 }
 try {
     $a = $site1[0]; $b2 = $site2[0]
@@ -559,8 +559,8 @@ Check 'Storage vendor tested vMSC with VCF 9.x' $null 'manual: confirm with your
 if ($Report.Count) { $Report | Export-Csv (Join-Path $OutputDir "$ClusterName-report-$Stamp.csv") -NoTypeInformation -Encoding UTF8 }
 if ($Mode -eq 'Report') {
     $f = @($Report | Where-Object Status -eq 'FAIL').Count
-    Write-Log $(if ($f) { "RESULT: $f item(s) not compliant with KB 417356 / design ($DesignSource)" } else { "RESULT: compliant with KB 417356 and the design ($DesignSource) for the items checked here" }) $(if ($f) {'Red'} else {'Green'})
+    Write-VmscLog $(if ($f) { "RESULT: $f item(s) not compliant with KB 417356 / design ($DesignSource)" } else { "RESULT: compliant with KB 417356 and the design ($DesignSource) for the items checked here" }) $(if ($f) {'Red'} else {'Green'})
 }
-if ($Mode -eq 'Plan') { Write-Log 'Plan only - nothing changed. Run with -Mode Apply to make these changes.' 'Yellow' }
-Write-Log "Log: $LogFile"
+if ($Mode -eq 'Plan') { Write-VmscLog 'Plan only - nothing changed. Run with -Mode Apply to make these changes.' 'Yellow' }
+Write-VmscLog "Log: $LogFile"
 Disconnect-VIServer -Server $vc -Confirm:$false

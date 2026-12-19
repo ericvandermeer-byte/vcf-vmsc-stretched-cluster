@@ -2,6 +2,7 @@
 vmsc-config.psd1
 *.psd1
 !vmsc-config.example.psd1
+!PSScriptAnalyzerSettings.psd1
 # output: logs, backups, reports
 vmsc-output/
 *.log

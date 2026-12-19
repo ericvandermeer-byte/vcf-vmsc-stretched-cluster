@@ -65,11 +65,6 @@ cluster configuration (and to read SDDC Manager, if used).
 - **VCF Management Services anti-affinity.** With more nodes than primary-site hosts,
   some nodes stay on the secondary site. Expected with a should-rule.
 
-## Disclaimer
-
-Community script, provided as-is, not supported by Broadcom. Run `Plan` and `Report`
-first, keep the backup JSON, and test in a lab.
-
 ## Conformance: KB 417356 as baseline, your design is leading
 
 The script applies and audits every KB 417356 recommendation. Where the customer design (LLD) decides
@@ -86,3 +81,21 @@ instead, and Report checks against them and marks the line `[design]`.
 Anti-affinity: an existing enabled VM-VM anti-affinity rule that already separates the same VMs (such as
 the one VCF creates for NSX) is kept; otherwise the script creates `<cluster>-aa-<name>`. Rollback removes
 the anti-affinity rules the script created.
+
+## Security
+
+- The repository is scanned with [Aikido Security](https://www.aikido.dev) (dependencies, SAST,
+  secrets including the git history, licenses, IaC, malware): no findings.
+- Every push and pull request runs [PSScriptAnalyzer](https://github.com/PowerShell/PSScriptAnalyzer)
+  (see `.github/workflows/psscriptanalyzer.yml`).
+- No credentials are stored: the scripts ask for them with `Get-Credential` and keep them in memory only.
+- `Plan` is the default mode and changes nothing; `Apply` writes a JSON backup before any change.
+
+## Disclaimer
+
+Community script, provided as-is, not supported by Broadcom. Run `Plan` and `Report`
+first, keep the backup JSON, and test in a lab.
+
+## Author
+
+Eric van der Meer. Issues and pull requests are welcome.

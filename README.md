@@ -44,11 +44,17 @@ and audits them.
 
 ```powershell
 Copy-Item .\vmsc-config.example.psd1 .\vmsc-config.psd1   # edit it
+.\Test-IsolationAddresses.ps1 -ConfigFile .\vmsc-config.psd1                       # check: every host reaches every isolation address
 .\Set-VcfVmscStretchedCluster.ps1 -ConfigFile .\vmsc-config.psd1                 # Plan (default): shows every change
 .\Set-VcfVmscStretchedCluster.ps1 -ConfigFile .\vmsc-config.psd1 -Mode Apply     # backup + changes
 .\Set-VcfVmscStretchedCluster.ps1 -ConfigFile .\vmsc-config.psd1 -Mode Report    # audit, OK/FAIL per KB item, CSV
 .\Set-VcfVmscStretchedCluster.ps1 -ConfigFile .\vmsc-config.psd1 -Mode Rollback -RollbackFile .\vmsc-output\backup-<cluster>-<time>.json
 ```
+
+Run `Test-IsolationAddresses.ps1` before `Apply`. It pings each isolation address from
+every host over vmk0, the interface vSphere HA uses, and changes nothing. A host that
+cannot reach an address may declare itself isolated and power off its VMs, so every
+line must be OK, for the addresses of both sites.
 
 Requirements: PowerShell 7+, VMware PowerCLI. An account with rights to change
 cluster configuration (and to read SDDC Manager, if used).

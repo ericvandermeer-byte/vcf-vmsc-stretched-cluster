@@ -17,6 +17,7 @@
     # One or more per site (e.g. both switches of a pair); max 10 in total. A host is isolated only when none answer.
     IsolationAddressAz1 = @('192.0.2.10','192.0.2.11')
     IsolationAddressAz2 = @('198.51.100.10','198.51.100.11')
+    # SkipIsolationTest = $true                     # skip the reachability ping (only if ICMP is blocked on purpose)
 
     # ----- VM discovery -----
     ExcludeVmPatterns = @('vCLS*')                 # VMs that must NOT get a site preference

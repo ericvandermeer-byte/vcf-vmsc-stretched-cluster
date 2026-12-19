@@ -18,7 +18,7 @@ jobs:
         run: |
           Set-PSRepository PSGallery -InstallationPolicy Trusted
           Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
-          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Warning, Error
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Warning, Error -Settings ./PSScriptAnalyzerSettings.psd1
           $results | Format-Table RuleName, Severity, ScriptName, Line, Message -AutoSize -Wrap
           $errors = @($results | Where-Object Severity -eq 'Error')
           if ($errors.Count -gt 0) { Write-Error "$($errors.Count) PSScriptAnalyzer error(s)"; exit 1 }

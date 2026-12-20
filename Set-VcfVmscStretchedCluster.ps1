@@ -42,6 +42,11 @@
   - Anti-affinity  : NSX Manager nodes (role from SDDC Manager) plus the AntiAffinity design
                      rules. An existing enabled anti-affinity rule that already separates the
                      same VMs (such as the one VCF creates for NSX) is kept and not duplicated.
+  - Isolation test : Plan, Apply and Report ping every isolation address from every host
+                     over vmk0 (the interface vSphere HA uses). Apply stops before any
+                     change if an address answers no host at all (likely a typo or a
+                     wrong IP); an address that fails on some hosts only is reported.
+                     -SkipIsolationTest skips it.
   - Names          : derived from the cluster name, e.g. <cluster>-az1-hosts, <cluster>-aa-<name>.
 
 .MODES
@@ -86,6 +91,8 @@ param(
     [string]$NamePrefix,                        # default: cluster name
     [string[]]$IsolationAddressAz1,             # one or more site-local IPs per site (max 10 in total)
     [string[]]$IsolationAddressAz2,
+    [string]$IsolationVmk = 'vmk0',             # interface for the isolation address reachability test
+    [switch]$SkipIsolationTest,                 # skip the ping test (e.g. ICMP blocked on purpose)
     [string[]]$VmscDatastores,                  # default: all shared datastores of the cluster
 
     [hashtable]$RolePatterns = @{
@@ -373,6 +380,41 @@ function Find-AaCover([string[]]$want) {
     foreach ($r in $existingAa) { if ($r.Enabled -and -not ($want | Where-Object { $_ -notin $r.VmNames })) { return $r } }
 }
 foreach ($k in $aaWanted.Keys) { Write-VmscLog ("  anti-affinity {0,-16} {1}{2}" -f $k, ($aaWanted[$k].Vms.Name -join ', '), (Get-DesignTag $aaWanted[$k].Design)) }
+
+# =====================================================================
+# ISOLATION ADDRESS REACHABILITY (Plan, Apply, Report)
+# =====================================================================
+$isoTest = @(@($IsolationAddressAz1) + @($IsolationAddressAz2) | Where-Object { $_ })
+if (-not $isoTest -and $Mode -eq 'Report') {
+    # no addresses given: test the ones that are configured on the cluster
+    $isoTest = @((Get-ClusterView).ConfigurationEx.DasConfig.Option |
+        Where-Object { $_ -and $_.Key -match '^das\.isolationaddress\d$' } | ForEach-Object { "$($_.Value)" })
+}
+if ($SkipIsolationTest) { Write-VmscLog '  skip   isolation address reachability (-SkipIsolationTest)' 'Yellow' }
+elseif ($isoTest) {
+    Write-VmscLog "----- Isolation address reachability (ping over $IsolationVmk from every host) -----" 'Cyan'
+    $testHosts = @($site1 + $site2)
+    $esxcli = @{}
+    $noneReach = @()
+    foreach ($ip in $isoTest) {
+        $failed = @(foreach ($h in $testHosts) {
+            $ok = $false
+            try {
+                if (-not $esxcli[$h.Name]) { $esxcli[$h.Name] = Get-EsxCli -VMHost $h -V2 }
+                $r = $esxcli[$h.Name].network.diag.ping.Invoke(@{ host = $ip; interface = $IsolationVmk; count = 2 })
+                $ok = ([int]$r.Summary.Received + [int]$r.Summary.Recieved) -gt 0   # esxcli has spelled it both ways
+            } catch { Write-Verbose "ping $ip from $($h.Name): $($_.Exception.Message)" }
+            if (-not $ok) { $h.Name }
+        })
+        Check "Isolation address $ip reachable" (-not $failed) $(if ($failed) { "no reply from $($failed.Count) of $($testHosts.Count) host(s): $($failed -join ', ')" } else { "all $($testHosts.Count) hosts reply" })
+        if ($failed.Count -eq $testHosts.Count) { $noneReach += $ip }
+    }
+    if ($noneReach) {
+        $msg = "Isolation address(es) $($noneReach -join ', ') answer from no host: check the IPs, or use -SkipIsolationTest if ICMP is blocked on purpose."
+        if ($Mode -eq 'Apply') { throw "$msg Nothing was changed." }
+        Write-VmscLog "  NOTE: $msg Apply will stop on this." 'Yellow'
+    }
+}
 
 $cv = Get-ClusterView; $c = $cv.ConfigurationEx; $das = $c.DasConfig; $drs = $c.DrsConfig
 

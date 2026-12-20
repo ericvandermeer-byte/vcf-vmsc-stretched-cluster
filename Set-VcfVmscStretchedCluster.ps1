@@ -21,6 +21,14 @@
                RolePriority   restart priority per role (default: VCF 9.1 startup order)
                AntiAffinity   extra VM-VM anti-affinity rules: @{ '<short name>' = @('<vm pattern>', ...) }
                               (NSX Manager nodes always get one when there are two or more)
+               IsolationResponse  powerOff (KB) | shutdown | none (leave powered on)
+               PdlResponse / ApdResponse / ApdTimeoutSeconds / ApdReaction   datastore failure handling
+               AdmissionControlMode  Percentage (KB, 50/50) | HostFailures | FailoverHosts | Disabled
+               PerformanceDegradationPercent   VMs tolerate this much degradation after a failure (KB: 100)
+               DrsMigrationThreshold / DrsAutomation   DRS aggressiveness (KB: 3, fullyAutomated)
+               VmSitePreference  VMs that prefer the other site (should-rule): @{ 'AZ2' = @('<vm pattern>') }
+               VmSiteMustRun     VMs pinned to one site (must-rule, HA can NOT restart them on the other site)
+               HeartbeatPolicy / HeartbeatDatastores / HeartbeatDatastoresPerHost   datastore heartbeating
 
 .DESIGN
   - Hosts per site : vSphere tags (category 'AZ', tags 'AZ1'/'AZ2') or explicit lists.
@@ -115,9 +123,39 @@ param(
     [string]$VmMonitoring = 'vmAndAppMonitoring',  # KB 417356: VM and application monitoring
     [hashtable]$AntiAffinity = @{},                # @{ 'ops-nodes' = @('*-ops1[a-c]') }
     [int]$MaxRttMs = 10,
+    # HA: what happens to VMs on an isolated host (KB: powerOff; shutdown needs VMware Tools; none = leave powered on)
+    [ValidateSet('powerOff','shutdown','none')][string]$IsolationResponse = 'powerOff',
+    # HA: datastore failure handling. ApdTimeoutSeconds 0 = leave the vSphere default (180 s)
+    [ValidateSet('disabled','warning','restartAggressive')][string]$PdlResponse = 'restartAggressive',
+    [ValidateSet('disabled','warning','restartConservative','restartAggressive')][string]$ApdResponse = 'restartConservative',
+    [ValidateRange(0,3600)][int]$ApdTimeoutSeconds = 0,
+    [ValidateSet('none','reset')][string]$ApdReaction = 'none',
+    # HA admission control. KB: Percentage 50 / 50. HostFailures = tolerate N hosts (cluster resource percentage computed
+    # from N), FailoverHosts = dedicated failover hosts (-AdmissionControlFailoverHosts), Disabled = off (not recommended).
+    [ValidateSet('Percentage','HostFailures','FailoverHosts','Disabled')][string]$AdmissionControlMode = 'Percentage',
+    [ValidateRange(0,100)][int]$AdmissionControlCpuPercent = 50,
+    [ValidateRange(0,100)][int]$AdmissionControlMemoryPercent = 50,
+    [ValidateRange(1,31)][int]$AdmissionControlHostFailures = 1,
+    [string[]]$AdmissionControlFailoverHosts,
+    [ValidateRange(0,100)][int]$PerformanceDegradationPercent = 100,
+    # DRS
+    [ValidateRange(1,5)][int]$DrsMigrationThreshold = 3,
+    [ValidateSet('fullyAutomated','partiallyAutomated','manual')][string]$DrsAutomation = 'fullyAutomated',
+    # VMs per site. Keys are site names (same as PrimarySite / SecondarySite), values are VM name patterns.
+    #   VmSitePreference : should-rule, DRS prefers that site, HA may still restart the VM on the other site
+    #   VmSiteMustRun    : must-rule, the VM stays on that site, HA will NOT restart it on the other site
+    [hashtable]$VmSitePreference = @{},
+    [hashtable]$VmSiteMustRun    = @{},
+    # HA datastore heartbeating. Empty policy = leave as it is. Per-host count 0 = vSphere default (2).
+    [ValidateSet('','allFeasibleDsWithUserPreference','userSelectedDs','allFeasibleDs')][string]$HeartbeatPolicy = '',
+    [string[]]$HeartbeatDatastores,
+    [ValidateRange(0,5)][int]$HeartbeatDatastoresPerHost = 0,
     [string]$OutputDir
 )
 $KbVmMonitoring = 'vmAndAppMonitoring'
+# KB 417356 values: a design value that differs from these is marked [design]
+$Kb = @{ IsolationResponse = 'powerOff'; PdlResponse = 'restartAggressive'; ApdResponse = 'restartConservative'; ApdReaction = 'none'
+         AdmissionControlMode = 'Percentage'; Percent = 50; Perf = 100; DrsRate = 3; DrsAuto = 'fullyAutomated' }
 function Get-DesignTag($isDesign) { if ($isDesign) { ' [design]' } else { '' } }
 
 $ErrorActionPreference = 'Stop'
@@ -201,6 +239,9 @@ function Save-Backup {
             Pdl = "$($das.DefaultVmSettings.VmComponentProtectionSettings.VmStorageProtectionForPDL)"; Apd = "$($das.DefaultVmSettings.VmComponentProtectionSettings.VmStorageProtectionForAPD)"
             AcType = $(if ($ac) { $ac.GetType().Name }); AcCpu = $ac.CpuFailoverResourcesPercent; AcMem = $ac.MemoryFailoverResourcesPercent
             AcAuto = $ac.AutoComputePercentages; AcFailoverLevel = $ac.FailoverLevel; AcPerfDegradation = $ac.ResourceReductionToToleratePercent
+            AcFailoverHosts = @(if ($ac -is [VMware.Vim.ClusterFailoverHostAdmissionControlPolicy]) { $ac.FailoverHosts | ForEach-Object { Get-Name $_ } })
+            ApdDelay = $das.DefaultVmSettings.VmComponentProtectionSettings.VmTerminateDelayForAPDSec; ApdReaction = "$($das.DefaultVmSettings.VmComponentProtectionSettings.VmReactionOnAPDCleared)"
+            HbPolicy = "$($das.HBDatastoreCandidatePolicy)"; HbDs = @($das.HeartbeatDatastore | Where-Object { $_ } | ForEach-Object { Get-Name $_ })
             Options = @($das.Option | Where-Object { $_ } | ForEach-Object { [ordered]@{ Key = $_.Key; Value = "$($_.Value)" } })
         }
         DasVm   = @($c.DasVmConfig | Where-Object { $_ } | ForEach-Object { [ordered]@{ Vm = Get-Name $_.Key; RestartPriority = "$($_.DasSettings.RestartPriority)" } })
@@ -225,10 +266,19 @@ if ($Mode -eq 'Rollback') {
         $x = Get-DrsVMHostRule -Cluster $cl -Name $r -ErrorAction SilentlyContinue
         if ($x) { Step "remove rule $r"; Remove-DrsVMHostRule -Rule $x -Confirm:$false }
     }
-    $aaPrefix = ($names.VmgMgmt -replace '-mgmt-vms$','') + '-aa-'
+    $pfx = $names.VmgMgmt -replace '-mgmt-vms$',''
+    $aaPrefix = "$pfx-aa-"
     foreach ($x in @(Get-DrsRule -Cluster $cl -Type VMAntiAffinity -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$aaPrefix*" })) {
         if ($x.Name -in $hadRules) { continue }
         Step "remove anti-affinity rule $($x.Name)"; Remove-DrsRule -Rule $x -Confirm:$false
+    }
+    foreach ($x in @(Get-DrsVMHostRule -Cluster $cl -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$pfx-pref-*" -or $_.Name -like "$pfx-pin-*" })) {
+        if ($x.Name -in $hadRules) { continue }
+        Step "remove site rule $($x.Name)"; Remove-DrsVMHostRule -Rule $x -Confirm:$false
+    }
+    foreach ($x in @(Get-DrsClusterGroup -Cluster $cl -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$pfx-pref-*" -or $_.Name -like "$pfx-pin-*" })) {
+        if ($x.Name -in $hadGroups) { continue }
+        Step "remove site group $($x.Name)"; Remove-DrsClusterGroup -DrsClusterGroup $x -Confirm:$false
     }
     foreach ($g in @($names.VmgMgmt, $names.VmgVsp, $names.HgPrimary, $names.HgSecondary)) {
         if ($g -in $hadGroups) { continue }
@@ -248,6 +298,8 @@ if ($Mode -eq 'Rollback') {
     if ($d.RestartPriority)   { $spec.DasConfig.DefaultVmSettings.RestartPriority = $d.RestartPriority }
     $vmcp = New-Object VMware.Vim.ClusterVmComponentProtectionSettings
     if ($d.Pdl) { $vmcp.VmStorageProtectionForPDL = $d.Pdl }; if ($d.Apd) { $vmcp.VmStorageProtectionForAPD = $d.Apd }
+    if ($null -ne $d.ApdDelay -and $d.ApdDelay -gt 0) { $vmcp.VmTerminateDelayForAPDSec = $d.ApdDelay }
+    if ($d.ApdReaction) { $vmcp.VmReactionOnAPDCleared = $d.ApdReaction }
     $spec.DasConfig.DefaultVmSettings.VmComponentProtectionSettings = $vmcp
     if ($d.AcType -eq 'ClusterFailoverResourcesAdmissionControlPolicy') {
         $ac = New-Object VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy
@@ -255,11 +307,19 @@ if ($Mode -eq 'Rollback') {
         $ac.AutoComputePercentages = $d.AcAuto; if ($d.AcFailoverLevel) { $ac.FailoverLevel = $d.AcFailoverLevel }
         if ($null -ne $d.AcPerfDegradation) { $ac.ResourceReductionToToleratePercent = $d.AcPerfDegradation }
         $spec.DasConfig.AdmissionControlPolicy = $ac
+    } elseif ($d.AcType -eq 'ClusterFailoverHostAdmissionControlPolicy') {
+        $ac = New-Object VMware.Vim.ClusterFailoverHostAdmissionControlPolicy
+        $ac.FailoverHosts = @($d.AcFailoverHosts | ForEach-Object { (Get-VMHost -Name $_ -Location $cl).ExtensionData.MoRef })
+        if ($d.AcFailoverLevel) { $ac.FailoverLevel = $d.AcFailoverLevel }
+        if ($null -ne $d.AcPerfDegradation) { $ac.ResourceReductionToToleratePercent = $d.AcPerfDegradation }
+        $spec.DasConfig.AdmissionControlPolicy = $ac
     }
+    if ($d.HbPolicy) { $spec.DasConfig.HBDatastoreCandidatePolicy = $d.HbPolicy }
+    if (@($d.HbDs).Count) { $spec.DasConfig.HeartbeatDatastore = @($d.HbDs | ForEach-Object { (Get-Datastore -RelatedObject $cl | Where-Object Name -eq $_).ExtensionData.MoRef }) }
     # options: restore old values; options the script added get an empty value (= removed)
     $cur = @($cv.ConfigurationEx.DasConfig.Option | Where-Object { $_ })
     $old = @{}; foreach ($o in @($d.Options)) { $old[$o.Key] = $o.Value }
-    $opts = foreach ($k in @((0..9 | ForEach-Object { "das.isolationaddress$_" }) + 'das.usedefaultisolationaddress')) {
+    $opts = foreach ($k in @((0..9 | ForEach-Object { "das.isolationaddress$_" }) + 'das.usedefaultisolationaddress' + 'das.heartbeatDsPerHost')) {
         if ($old.ContainsKey($k) -or ($cur | Where-Object Key -eq $k)) { $o = New-Object VMware.Vim.OptionValue; $o.Key = $k; $o.Value = $(if ($old.ContainsKey($k)) { $old[$k] } else { '' }); $o }
     }
     if ($opts) { $spec.DasConfig.Option = @($opts) }
@@ -364,6 +424,29 @@ foreach ($vm in $vsp)  { Write-VmscLog ("  vsp  : {0,-34} (managed by Kubernetes
 foreach ($vm in $excluded) { Write-VmscLog "  excl : $($vm.Name)" }
 if ($vsp.Count -gt $site1.Count) { Write-VmscLog "  NOTE: $($vsp.Count) VSP nodes vs $($site1.Count) hosts in $PrimarySite. With host anti-affinity between those nodes, DRS keeps some on $SecondarySite (should-rule, expected)." 'Yellow' }
 
+# per-site VM design (VmSitePreference = should-rule, VmSiteMustRun = must-rule). These VMs leave the default groups.
+$siteHg = @{ $PrimarySite = $N.HgPrimary; $SecondarySite = $N.HgSecondary }
+$siteSets = [System.Collections.Generic.List[object]]::new(); $taken = @{}
+foreach ($kind in 'pin','pref') {
+    $src = if ($kind -eq 'pin') { $VmSiteMustRun } else { $VmSitePreference }
+    foreach ($site in @($src.Keys)) {
+        if (-not $siteHg.ContainsKey($site)) { throw "Site '$site' in $(if ($kind -eq 'pin') {'VmSiteMustRun'} else {'VmSitePreference'}) is not '$PrimarySite' or '$SecondarySite'." }
+        $pats = @($src[$site])
+        $hit  = @($cand | Where-Object { $vmNm = $_.Name; $pats | Where-Object { $vmNm -like $_ } })
+        $vms  = @($hit | Where-Object { -not $taken.ContainsKey($_.Name) })
+        foreach ($v in @($hit | Where-Object { $taken.ContainsKey($_.Name) })) { Write-VmscLog "  site rule: $($v.Name) matches more than one site entry, first one wins ($($taken[$v.Name]))" 'Yellow' }
+        if (-not $vms) { Write-VmscLog "  site rule $kind/${site}: no VM matches $($pats -join ', ') - skipped" 'Yellow'; continue }
+        foreach ($v in $vms) { $taken[$v.Name] = "$kind $site" }
+        $sk = $site.ToLower(); $must = ($kind -eq 'pin')
+        $siteSets.Add([pscustomobject]@{ Kind = $kind; Site = $site; Must = $must; Vms = $vms; HostGroup = $siteHg[$site]
+            Group = "$NamePrefix-$kind-$sk-vms"; Rule = "$NamePrefix-$kind-$sk-vms-$(if ($must) {'must'} else {'should'})-$sk" })
+        Write-VmscLog ("  site  : {0,-6} {1} {2} [design]" -f $site, $(if ($must) {'MUST run on  '} else {'prefers      '}), ($vms.Name -join ', ')) $(if ($must) {'Yellow'} else {'Gray'})
+        if ($must) { Write-VmscLog "  WARNING: must-rule for $($vms.Name -join ', '): vSphere HA will NOT restart these VMs on $(if ($site -eq $PrimarySite) {$SecondarySite} else {$PrimarySite}) when $site fails." 'Yellow' }
+    }
+}
+$mgmtG = @($mgmt | Where-Object { -not $taken.ContainsKey($_.Name) })
+$vspG  = @($vsp  | Where-Object { -not $taken.ContainsKey($_.Name) })
+
 # desired VM-VM anti-affinity sets: NSX managers (VCF) + design rules
 $aaWanted = [ordered]@{}
 $nsxVms = @($mgmt | Where-Object { $roleOf[$_.Name] -eq 'Nsx' })
@@ -425,18 +508,27 @@ if ($Mode -eq 'Report') {
     Write-VmscLog '----- KB 417356 audit -----' 'Cyan'
     $grp = { param($gName) $c.Group | Where-Object { $_ -and $_.Name -eq $gName } }
     Check 'Hosts split over two sites' ($site1.Count -gt 0 -and $site2.Count -gt 0 -and -not $untagged) "$PrimarySite $($site1.Count), $SecondarySite $($site2.Count)$(if ($untagged) { ", not assigned: $($untagged.Name -join ', ')" })"
-    Check 'DRS: fully automated' ($drs.Enabled -and "$($drs.DefaultVmBehavior)" -eq 'fullyAutomated') "$($drs.Enabled) / $($drs.DefaultVmBehavior)"
-    Check 'DRS: migration threshold 3' ($drs.VmotionRate -eq 3) "$($drs.VmotionRate)"
+    Check "DRS: automation = $DrsAutomation$(Get-DesignTag ($DrsAutomation -ne $Kb.DrsAuto))" ($drs.Enabled -and "$($drs.DefaultVmBehavior)" -eq $DrsAutomation) "$($drs.Enabled) / $($drs.DefaultVmBehavior)"
+    Check "DRS: migration threshold $DrsMigrationThreshold$(Get-DesignTag ($DrsMigrationThreshold -ne $Kb.DrsRate))" ($drs.VmotionRate -eq $DrsMigrationThreshold) "$($drs.VmotionRate)"
     Check 'HA: host monitoring enabled' ($das.Enabled -and $das.HostMonitoring -eq 'enabled') "$($das.HostMonitoring)"
-    Check 'HA: host isolation = power off and restart' ("$($das.DefaultVmSettings.IsolationResponse)" -eq 'powerOff') "$($das.DefaultVmSettings.IsolationResponse)"
+    Check "HA: host isolation response = $IsolationResponse$(Get-DesignTag ($IsolationResponse -ne $Kb.IsolationResponse))" ("$($das.DefaultVmSettings.IsolationResponse)" -eq $IsolationResponse) "$($das.DefaultVmSettings.IsolationResponse)"
     $vmcp = $das.DefaultVmSettings.VmComponentProtectionSettings
-    Check 'HA: PDL = power off and restart' ($das.VmComponentProtecting -eq 'enabled' -and "$($vmcp.VmStorageProtectionForPDL)" -eq 'restartAggressive') "$($das.VmComponentProtecting) / $($vmcp.VmStorageProtectionForPDL)"
-    Check 'HA: APD = power off and restart (conservative)' ("$($vmcp.VmStorageProtectionForAPD)" -eq 'restartConservative') "$($vmcp.VmStorageProtectionForAPD)"
+    Check "HA: PDL = $PdlResponse$(Get-DesignTag ($PdlResponse -ne $Kb.PdlResponse))" ($das.VmComponentProtecting -eq 'enabled' -and "$($vmcp.VmStorageProtectionForPDL)" -eq $PdlResponse) "$($das.VmComponentProtecting) / $($vmcp.VmStorageProtectionForPDL)"
+    Check "HA: APD = $ApdResponse$(Get-DesignTag ($ApdResponse -ne $Kb.ApdResponse))" ("$($vmcp.VmStorageProtectionForAPD)" -eq $ApdResponse) "$($vmcp.VmStorageProtectionForAPD)"
+    if ($ApdTimeoutSeconds -gt 0) { Check "HA: APD timeout $ApdTimeoutSeconds s [design]" ($vmcp.VmTerminateDelayForAPDSec -eq $ApdTimeoutSeconds) "$($vmcp.VmTerminateDelayForAPDSec)" }
+    if ($ApdReaction -ne $Kb.ApdReaction) { Check "HA: response when APD clears = $ApdReaction [design]" ("$($vmcp.VmReactionOnAPDCleared)" -eq $ApdReaction) "$($vmcp.VmReactionOnAPDCleared)" }
     Check "HA: VM monitoring = $VmMonitoring$(Get-DesignTag ($VmMonitoring -ne $KbVmMonitoring))" ($das.VmMonitoring -eq $VmMonitoring) "$($das.VmMonitoring)$(if ($VmMonitoring -ne $KbVmMonitoring) { " (KB: $KbVmMonitoring, design: $DesignSource)" })"
     $ac = $das.AdmissionControlPolicy
-    $acOk = $das.AdmissionControlEnabled -and $ac -is [VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy] -and -not $ac.AutoComputePercentages -and $ac.CpuFailoverResourcesPercent -eq 50 -and $ac.MemoryFailoverResourcesPercent -eq 50
-    Check 'HA: admission control 50% CPU / 50% memory' $acOk "$(if ($ac) { "$($ac.GetType().Name) cpu $($ac.CpuFailoverResourcesPercent)% mem $($ac.MemoryFailoverResourcesPercent)% auto $($ac.AutoComputePercentages)" } else { 'none' })"
-    Check 'HA: performance degradation tolerated 100%' ($ac.ResourceReductionToToleratePercent -eq 100) "$($ac.ResourceReductionToToleratePercent)"
+    $acNow = "$(if ($ac) { "$($ac.GetType().Name) cpu $($ac.CpuFailoverResourcesPercent)% mem $($ac.MemoryFailoverResourcesPercent)% auto $($ac.AutoComputePercentages) hosts $($ac.FailoverLevel)" } else { 'none' }), enabled $($das.AdmissionControlEnabled)"
+    $acDesign = ($AdmissionControlMode -ne $Kb.AdmissionControlMode -or $AdmissionControlCpuPercent -ne $Kb.Percent -or $AdmissionControlMemoryPercent -ne $Kb.Percent)
+    switch ($AdmissionControlMode) {
+        'Percentage'   { Check "HA: admission control $AdmissionControlCpuPercent% CPU / $AdmissionControlMemoryPercent% memory$(Get-DesignTag $acDesign)" ($das.AdmissionControlEnabled -and $ac -is [VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy] -and -not $ac.AutoComputePercentages -and $ac.CpuFailoverResourcesPercent -eq $AdmissionControlCpuPercent -and $ac.MemoryFailoverResourcesPercent -eq $AdmissionControlMemoryPercent) $acNow }
+        'HostFailures' { Check "HA: admission control tolerates $AdmissionControlHostFailures host failure(s) [design]" ($das.AdmissionControlEnabled -and $ac -is [VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy] -and $ac.AutoComputePercentages -and $ac.FailoverLevel -eq $AdmissionControlHostFailures) $acNow }
+        'FailoverHosts'{ $fh = @(if ($ac -is [VMware.Vim.ClusterFailoverHostAdmissionControlPolicy]) { $ac.FailoverHosts | ForEach-Object { Get-Name $_ } }); $wantFh = @(Resolve-HostList $AdmissionControlFailoverHosts | ForEach-Object Name)
+                         Check "HA: admission control failover hosts $($wantFh -join ', ') [design]" ($das.AdmissionControlEnabled -and $ac -is [VMware.Vim.ClusterFailoverHostAdmissionControlPolicy] -and -not ($wantFh | Where-Object { $_ -notin $fh }) -and $fh.Count -eq $wantFh.Count) "$($fh -join ', ')" }
+        'Disabled'     { Check 'HA: admission control disabled [design]' (-not $das.AdmissionControlEnabled) $acNow }
+    }
+    if ($AdmissionControlMode -ne 'Disabled') { Check "HA: performance degradation tolerated $PerformanceDegradationPercent%$(Get-DesignTag ($PerformanceDegradationPercent -ne $Kb.Perf))" ($ac.ResourceReductionToToleratePercent -eq $PerformanceDegradationPercent) "$($ac.ResourceReductionToToleratePercent)" }
     $o = @{}; foreach ($x in @($das.Option | Where-Object { $_ })) { $o[$x.Key] = "$($x.Value)" }
     $isoNow = @(0..9 | ForEach-Object { $o["das.isolationaddress$_"] } | Where-Object { $_ })
     foreach ($p in @(@($PrimarySite, $IsolationAddressAz1), @($SecondarySite, $IsolationAddressAz2))) {
@@ -445,20 +537,31 @@ if ($Mode -eq 'Report') {
     }
     if (-not ($IsolationAddressAz1 -or $IsolationAddressAz2)) { Check 'HA: isolation addresses (at least one per site)' ($isoNow.Count -ge 2) "$($isoNow -join ', ')" }
     Check 'HA: das.usedefaultisolationaddress false' ($o['das.usedefaultisolationaddress'] -eq 'false') "$($o['das.usedefaultisolationaddress'])"
+    $hbNow = @($das.HeartbeatDatastore | Where-Object { $_ } | ForEach-Object { Get-Name $_ })
+    $hbPolWant = if ($HeartbeatPolicy) { $HeartbeatPolicy } elseif ($HeartbeatDatastores) { 'allFeasibleDsWithUserPreference' }
+    if ($hbPolWant) { Check "HA: heartbeat datastore policy = $hbPolWant [design]" ("$($das.HBDatastoreCandidatePolicy)" -eq $hbPolWant) "$($das.HBDatastoreCandidatePolicy)" }
+    if ($HeartbeatDatastores) { Check "HA: heartbeat datastores $($HeartbeatDatastores -join ', ') [design]" (-not ($HeartbeatDatastores | Where-Object { $_ -notin $hbNow })) "set: $($hbNow -join ', ')" }
+    if ($HeartbeatDatastoresPerHost -gt 0) { Check "HA: das.heartbeatDsPerHost $HeartbeatDatastoresPerHost [design]" ($o['das.heartbeatDsPerHost'] -eq "$HeartbeatDatastoresPerHost") "$($o['das.heartbeatDsPerHost'])" }
     Check 'DRS host group site A' ([bool](& $grp $N.HgPrimary)) $N.HgPrimary
     Check 'DRS host group site B' ([bool](& $grp $N.HgSecondary)) $N.HgSecondary
     $g = & $grp $N.VmgMgmt
     $inG = @(if ($g) { $g.Vm | ForEach-Object { Get-Name $_ } })
-    $miss = @($mgmt | Where-Object { $_.Name -notin $inG })
+    $miss = @($mgmtG | Where-Object { $_.Name -notin $inG })
     Check 'DRS VM group management components' ($g -and -not $miss) "$($N.VmgMgmt)$(if ($miss) { ' - missing: ' + ($miss.Name -join ', ') })"
-    if ($vsp) {
+    if ($vspG) {
         $g2 = & $grp $N.VmgVsp; $inG2 = @(if ($g2) { $g2.Vm | ForEach-Object { Get-Name $_ } })
-        $miss2 = @($vsp | Where-Object { $_.Name -notin $inG2 })
+        $miss2 = @($vspG | Where-Object { $_.Name -notin $inG2 })
         Check 'DRS VM group management services nodes' ($g2 -and -not $miss2) "$($N.VmgVsp)$(if ($miss2) { ' - missing (re-run Apply): ' + ($miss2.Name -join ', ') })"
     }
-    foreach ($rn in @($N.RuleMgmt) + $(if ($vsp) { $N.RuleVsp })) {
+    foreach ($rn in @($(if ($mgmtG) { $N.RuleMgmt })) + @($(if ($vspG) { $N.RuleVsp }))) {
         $r = $c.Rule | Where-Object { $_ -and $_.Name -eq $rn }
         Check "VM/Host rule $rn" ($r -and $r.Enabled -and -not $r.Mandatory -and $r.AffineHostGroupName -eq $N.HgPrimary) "$(if ($r) { "enabled $($r.Enabled), must $($r.Mandatory), host group $($r.AffineHostGroupName)" } else { 'missing' })"
+    }
+    foreach ($ss in $siteSets) {
+        $sg = & $grp $ss.Group; $inS = @(if ($sg) { $sg.Vm | ForEach-Object { Get-Name $_ } }); $missS = @($ss.Vms | Where-Object { $_.Name -notin $inS })
+        Check "Site VMs $($ss.Site) $(if ($ss.Must) {'must'} else {'should'}) [design]" ($sg -and -not $missS) "$($ss.Group)$(if ($missS) { ' - missing: ' + ($missS.Name -join ', ') })"
+        $r = $c.Rule | Where-Object { $_ -and $_.Name -eq $ss.Rule }
+        Check "VM/Host rule $($ss.Rule) [design]" ($r -and $r.Enabled -and ($r.Mandatory -eq $ss.Must) -and $r.AffineHostGroupName -eq $ss.HostGroup) "$(if ($r) { "enabled $($r.Enabled), must $($r.Mandatory), host group $($r.AffineHostGroupName)" } else { 'missing' })"
     }
     $wrongPrio = foreach ($vm in @($mgmt + $vsp)) {
         $role = if ($vm.Name -in $vsp.Name) { 'Vsp' } elseif ($roleOf[$vm.Name]) { $roleOf[$vm.Name] } else { 'Other' }
@@ -496,19 +599,21 @@ if ($Mode -in 'Plan','Apply') {
     }
     Sync-Group $N.HgPrimary   -IsHost $site1
     Sync-Group $N.HgSecondary -IsHost $site2
-    Sync-Group $N.VmgMgmt $mgmt
-    Sync-Group $N.VmgVsp  $vsp
+    Sync-Group $N.VmgMgmt $mgmtG
+    Sync-Group $N.VmgVsp  $vspG
+    foreach ($ss in $siteSets) { Sync-Group $ss.Group $ss.Vms }
 
     Write-VmscLog "----- VM/Host rules (should run on $PrimarySite) -----" 'Cyan'
-    function Sync-Rule($name, $vmg, $hg) {
+    function Sync-Rule($name, $vmg, $hg, $type = 'ShouldRunOn') {
         $r = Get-DrsVMHostRule -Cluster $cl -Name $name -ErrorAction SilentlyContinue
-        if ($r -and $r.Type -eq 'ShouldRunOn' -and $r.Enabled -and $r.VMGroup.Name -eq $vmg -and $r.VMHostGroup.Name -eq $hg) { Write-VmscLog "  ok     $name"; return }
-        if ($r) { Step "update $name"; if ($Doing) { Set-DrsVMHostRule -Rule $r -Type ShouldRunOn -Enabled $true -VMGroup (Get-DrsClusterGroup -Cluster $cl -Name $vmg) -VMHostGroup (Get-DrsClusterGroup -Cluster $cl -Name $hg) | Out-Null }; return }
-        Step "create ${name}: $vmg SHOULD run on $hg"
-        if ($Doing) { New-DrsVMHostRule -Cluster $cl -Name $name -VMGroup (Get-DrsClusterGroup -Cluster $cl -Name $vmg) -VMHostGroup (Get-DrsClusterGroup -Cluster $cl -Name $hg) -Type ShouldRunOn -Enabled $true | Out-Null }
+        if ($r -and $r.Type -eq $type -and $r.Enabled -and $r.VMGroup.Name -eq $vmg -and $r.VMHostGroup.Name -eq $hg) { Write-VmscLog "  ok     $name"; return }
+        if ($r) { Step "update $name"; if ($Doing) { Set-DrsVMHostRule -Rule $r -Type $type -Enabled $true -VMGroup (Get-DrsClusterGroup -Cluster $cl -Name $vmg) -VMHostGroup (Get-DrsClusterGroup -Cluster $cl -Name $hg) | Out-Null }; return }
+        Step "create ${name}: $vmg $(if ($type -eq 'MustRunOn') {'MUST'} else {'SHOULD'}) run on $hg$(if ($type -eq 'MustRunOn') {' [design]'})"
+        if ($Doing) { New-DrsVMHostRule -Cluster $cl -Name $name -VMGroup (Get-DrsClusterGroup -Cluster $cl -Name $vmg) -VMHostGroup (Get-DrsClusterGroup -Cluster $cl -Name $hg) -Type $type -Enabled $true | Out-Null }
     }
-    if ($mgmt) { Sync-Rule $N.RuleMgmt $N.VmgMgmt $N.HgPrimary }
-    if ($vsp)  { Sync-Rule $N.RuleVsp  $N.VmgVsp  $N.HgPrimary }
+    if ($mgmtG) { Sync-Rule $N.RuleMgmt $N.VmgMgmt $N.HgPrimary }
+    if ($vspG)  { Sync-Rule $N.RuleVsp  $N.VmgVsp  $N.HgPrimary }
+    foreach ($ss in $siteSets) { Sync-Rule $ss.Rule $ss.Group $ss.HostGroup $(if ($ss.Must) { 'MustRunOn' } else { 'ShouldRunOn' }) }
 
     Write-VmscLog '----- VM-VM anti-affinity -----' 'Cyan'
     foreach ($k in $aaWanted.Keys) {
@@ -521,25 +626,52 @@ if ($Mode -in 'Plan','Apply') {
     }
 
     Write-VmscLog "----- vSphere DRS + HA (KB 417356, design: $DesignSource) -----" 'Cyan'
+    $acDesignPlan = ($AdmissionControlMode -ne $Kb.AdmissionControlMode -or $AdmissionControlCpuPercent -ne $Kb.Percent -or $AdmissionControlMemoryPercent -ne $Kb.Percent)
     $spec = New-Object VMware.Vim.ClusterConfigSpecEx
     $spec.DrsConfig = New-Object VMware.Vim.ClusterDrsConfigInfo
-    $spec.DrsConfig.Enabled = $true; $spec.DrsConfig.DefaultVmBehavior = 'fullyAutomated'; $spec.DrsConfig.VmotionRate = 3
+    $spec.DrsConfig.Enabled = $true; $spec.DrsConfig.DefaultVmBehavior = $DrsAutomation; $spec.DrsConfig.VmotionRate = $DrsMigrationThreshold
     $spec.DasConfig = New-Object VMware.Vim.ClusterDasConfigInfo
     $spec.DasConfig.Enabled = $true; $spec.DasConfig.HostMonitoring = 'enabled'; $spec.DasConfig.VmMonitoring = $VmMonitoring
-    $spec.DasConfig.VmComponentProtecting = 'enabled'; $spec.DasConfig.AdmissionControlEnabled = $true
-    $ac = New-Object VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy
-    $ac.CpuFailoverResourcesPercent = 50; $ac.MemoryFailoverResourcesPercent = 50; $ac.AutoComputePercentages = $false
-    $ac.FailoverLevel = 1; $ac.ResourceReductionToToleratePercent = 100
-    try { $ac.PMemAdmissionControlEnabled = $false } catch { Write-Verbose 'PMem admission control not available on this vSphere API version' }
-    $spec.DasConfig.AdmissionControlPolicy = $ac
+    $spec.DasConfig.VmComponentProtecting = 'enabled'; $spec.DasConfig.AdmissionControlEnabled = ($AdmissionControlMode -ne 'Disabled')
+    switch ($AdmissionControlMode) {
+        'Percentage' {
+            $ac = New-Object VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy
+            $ac.CpuFailoverResourcesPercent = $AdmissionControlCpuPercent; $ac.MemoryFailoverResourcesPercent = $AdmissionControlMemoryPercent; $ac.AutoComputePercentages = $false
+            $ac.FailoverLevel = 1; $ac.ResourceReductionToToleratePercent = $PerformanceDegradationPercent
+            try { $ac.PMemAdmissionControlEnabled = $false } catch { Write-Verbose 'PMem admission control not available on this vSphere API version' }
+        }
+        'HostFailures' {
+            # "cluster resource percentage", computed by vSphere from the number of host failures to tolerate
+            $ac = New-Object VMware.Vim.ClusterFailoverResourcesAdmissionControlPolicy
+            $ac.AutoComputePercentages = $true; $ac.FailoverLevel = $AdmissionControlHostFailures; $ac.ResourceReductionToToleratePercent = $PerformanceDegradationPercent
+            try { $ac.PMemAdmissionControlEnabled = $false } catch { Write-Verbose 'PMem admission control not available on this vSphere API version' }
+        }
+        'FailoverHosts' {
+            if (-not $AdmissionControlFailoverHosts) { throw 'AdmissionControlMode FailoverHosts needs -AdmissionControlFailoverHosts.' }
+            $fh = @(Resolve-HostList $AdmissionControlFailoverHosts)
+            if (-not ($fh | Where-Object { $_.Name -in $site1.Name }) -or -not ($fh | Where-Object { $_.Name -in $site2.Name })) {
+                Write-VmscLog '  WARNING: all dedicated failover hosts are in one site - after a site failure there is no failover capacity. Use at least one per site.' 'Yellow' }
+            $ac = New-Object VMware.Vim.ClusterFailoverHostAdmissionControlPolicy
+            $ac.FailoverHosts = @($fh | ForEach-Object { $_.ExtensionData.MoRef }); $ac.FailoverLevel = $fh.Count; $ac.ResourceReductionToToleratePercent = $PerformanceDegradationPercent
+        }
+        default { $ac = $null; Write-VmscLog '  WARNING: admission control disabled by design - HA no longer guarantees restart capacity after a failure.' 'Yellow' }
+    }
+    if ($ac) { $spec.DasConfig.AdmissionControlPolicy = $ac }
     $spec.DasConfig.DefaultVmSettings = New-Object VMware.Vim.ClusterDasVmSettings
-    $spec.DasConfig.DefaultVmSettings.IsolationResponse = 'powerOff'
+    $spec.DasConfig.DefaultVmSettings.IsolationResponse = $IsolationResponse
     $vmcp = New-Object VMware.Vim.ClusterVmComponentProtectionSettings
-    $vmcp.VmStorageProtectionForPDL = 'restartAggressive'; $vmcp.VmStorageProtectionForAPD = 'restartConservative'; $vmcp.VmReactionOnAPDCleared = 'none'
+    $vmcp.VmStorageProtectionForPDL = $PdlResponse; $vmcp.VmStorageProtectionForAPD = $ApdResponse; $vmcp.VmReactionOnAPDCleared = $ApdReaction
+    if ($ApdTimeoutSeconds -gt 0) { $vmcp.VmTerminateDelayForAPDSec = $ApdTimeoutSeconds }
     $spec.DasConfig.DefaultVmSettings.VmComponentProtectionSettings = $vmcp
-    Step 'DRS: fully automated, migration threshold 3'
-    Step "HA : host monitoring, restart VMs, isolation power off + restart, PDL power off + restart, APD conservative, VM monitoring $VmMonitoring$(Get-DesignTag ($VmMonitoring -ne $KbVmMonitoring))"
-    Step 'HA : admission control 1 host, 50% CPU / 50% memory (override), performance degradation 100%, PMem off'
+    Step "DRS: $DrsAutomation, migration threshold $DrsMigrationThreshold$(Get-DesignTag (($DrsAutomation -ne $Kb.DrsAuto) -or ($DrsMigrationThreshold -ne $Kb.DrsRate)))"
+    Step "HA : host monitoring, restart VMs, isolation $IsolationResponse$(Get-DesignTag ($IsolationResponse -ne $Kb.IsolationResponse)), PDL $PdlResponse$(Get-DesignTag ($PdlResponse -ne $Kb.PdlResponse)), APD $ApdResponse$(Get-DesignTag ($ApdResponse -ne $Kb.ApdResponse))$(if ($ApdTimeoutSeconds -gt 0) { ", APD timeout $ApdTimeoutSeconds s [design]" }), VM monitoring $VmMonitoring$(Get-DesignTag ($VmMonitoring -ne $KbVmMonitoring))"
+    $acText = switch ($AdmissionControlMode) {
+        'Percentage'   { "$AdmissionControlCpuPercent% CPU / $AdmissionControlMemoryPercent% memory$(Get-DesignTag $acDesignPlan)" }
+        'HostFailures' { "tolerate $AdmissionControlHostFailures host failure(s) [design]" }
+        'FailoverHosts'{ "dedicated failover hosts $($AdmissionControlFailoverHosts -join ', ') [design]" }
+        default        { 'DISABLED [design]' } }
+    Step "HA : admission control $acText, performance degradation $PerformanceDegradationPercent%$(Get-DesignTag ($PerformanceDegradationPercent -ne $Kb.Perf)), PMem off"
+    $dasOpts = [System.Collections.Generic.List[object]]::new()
     $iso1 = @($IsolationAddressAz1 | Where-Object { $_ }); $iso2 = @($IsolationAddressAz2 | Where-Object { $_ })
     if ($iso1 -and $iso2) {
         $iso = @(); $isoSite = @()
@@ -554,10 +686,25 @@ if ($Mode -in 'Plan','Apply') {
             if ($i -lt $iso.Count) { New-Object VMware.Vim.OptionValue -Property @{ Key = $k; Value = $iso[$i] } }
             elseif ($k -in $curKeys) { New-Object VMware.Vim.OptionValue -Property @{ Key = $k; Value = '' } }   # remove stale higher index
         }
-        $spec.DasConfig.Option = @(@($opts) + (New-Object VMware.Vim.OptionValue -Property @{ Key = 'das.usedefaultisolationaddress'; Value = 'false' }))
+        foreach ($ov in (@($opts) + (New-Object VMware.Vim.OptionValue -Property @{ Key = 'das.usedefaultisolationaddress'; Value = 'false' }))) { if ($ov) { $dasOpts.Add($ov) } }
         $desc = for ($i = 0; $i -lt $iso.Count; $i++) { "das.isolationaddress$i $($iso[$i]) ($($isoSite[$i]))" }
         Step "HA : $($desc -join ', '), das.usedefaultisolationaddress false"
     } else { Write-VmscLog '  skip   isolation addresses: give -IsolationAddressAz1/-IsolationAddressAz2 (a site-local IP per site, not a gateway shared between sites)' 'Yellow' }
+
+    # datastore heartbeating (design)
+    $hbPol = if ($HeartbeatPolicy) { $HeartbeatPolicy } elseif ($HeartbeatDatastores) { 'allFeasibleDsWithUserPreference' }
+    if ($hbPol -eq 'userSelectedDs' -and -not $HeartbeatDatastores) { throw 'HeartbeatPolicy userSelectedDs needs -HeartbeatDatastores.' }
+    if ($hbPol) { $spec.DasConfig.HBDatastoreCandidatePolicy = $hbPol }
+    if ($HeartbeatDatastores) {
+        $hbDs = @(Get-Datastore -RelatedObject $cl | Where-Object { $_.Name -in $HeartbeatDatastores })
+        $hbMissing = @($HeartbeatDatastores | Where-Object { $_ -notin $hbDs.Name })
+        if ($hbMissing) { throw "Heartbeat datastore(s) not found on cluster ${ClusterName}: $($hbMissing -join ', ')" }
+        foreach ($d in ($hbDs | Where-Object { -not $_.ExtensionData.Summary.MultipleHostAccess })) { Write-VmscLog "  WARNING: heartbeat datastore $($d.Name) is not visible to all hosts" 'Yellow' }
+        $spec.DasConfig.HeartbeatDatastore = @($hbDs | ForEach-Object { $_.ExtensionData.MoRef })
+    }
+    if ($HeartbeatDatastoresPerHost -gt 0) { $dasOpts.Add((New-Object VMware.Vim.OptionValue -Property @{ Key = 'das.heartbeatDsPerHost'; Value = "$HeartbeatDatastoresPerHost" })) }
+    if ($hbPol -or $HeartbeatDatastoresPerHost -gt 0) { Step "HA : datastore heartbeating $hbPol$(if ($HeartbeatDatastores) { ' on ' + ($HeartbeatDatastores -join ', ') })$(if ($HeartbeatDatastoresPerHost -gt 0) { ", $HeartbeatDatastoresPerHost per host" }) [design]" }
+    if ($dasOpts.Count) { $spec.DasConfig.Option = @($dasOpts) }
 
     $vmSpecs = foreach ($vm in @($mgmt + $vsp)) {
         $role = if ($vm.Name -in $vsp.Name) { 'Vsp' } elseif ($roleOf[$vm.Name]) { $roleOf[$vm.Name] } else { 'Other' }

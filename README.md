@@ -86,6 +86,39 @@ instead, and Report checks against them and marks the line `[design]`.
 | `VmMonitoring` | `vmAndAppMonitoring` | `vmMonitoringDisabled` |
 | `RolePriority` | VCF 9.1 startup order | vCenter and NSX `high` |
 | `AntiAffinity` | NSX Manager nodes only | extra rules, e.g. VCF Operations nodes and collectors |
+| `IsolationResponse` | `powerOff` | `shutdown` (needs VMware Tools) or `none` (leave powered on) |
+| `PdlResponse` | `restartAggressive` | `warning` or `disabled` |
+| `ApdResponse` | `restartConservative` | `restartAggressive`, `warning` or `disabled` |
+| `ApdTimeoutSeconds` | not set (vSphere default 180) | `120` |
+| `ApdReaction` | `none` | `reset` (reset VMs when the APD clears) |
+| `AdmissionControlMode` | `Percentage`, 50% CPU / 50% memory | `HostFailures`, `FailoverHosts` or `Disabled` |
+| `AdmissionControlCpuPercent` / `AdmissionControlMemoryPercent` | `50` / `50` | `40` / `40` for sites with unequal capacity |
+| `AdmissionControlHostFailures` | `1` (only with `HostFailures`) | `2` |
+| `AdmissionControlFailoverHosts` | none (only with `FailoverHosts`) | one dedicated failover host per site |
+| `PerformanceDegradationPercent` | `100` | `25` (stricter: VMs may only slow down 25% after a failure) |
+| `DrsAutomation` | `fullyAutomated` | `partiallyAutomated` (during a migration period) |
+| `DrsMigrationThreshold` | `3` | `2` or `4` |
+| `VmSitePreference` | all VMs prefer the primary site | `@{ 'AZ2' = @('*-ops1b') }`: these VMs prefer AZ2 (should-rule) |
+| `VmSiteMustRun` | none | `@{ 'AZ1' = @('*-license*') }`: pinned to AZ1 (must-rule, see warning) |
+| `HeartbeatPolicy` | not touched | `allFeasibleDsWithUserPreference`, `userSelectedDs`, `allFeasibleDs` |
+| `HeartbeatDatastores` | not touched | one preferred datastore per site |
+| `HeartbeatDatastoresPerHost` | not touched (vSphere default 2) | `4` |
+
+Notes on the overrides:
+
+- **Admission control.** `Percentage` is the KB setting. `HostFailures` lets vSphere compute the percentage from
+  the number of hosts to tolerate. `FailoverHosts` uses dedicated failover hosts; put at least one in each site,
+  otherwise a site failure leaves no failover capacity (the script warns). `Disabled` is allowed but logged as a warning.
+- **Must-rules (`VmSiteMustRun`).** A must-rule is also enforced by vSphere HA: if the site fails, the VM is
+  **not** restarted on the other site. Use it only for VMs that cannot run on the other site anyway.
+  The script logs a warning for every must-rule.
+- **Site per VM.** Matching VMs leave the default management groups and get their own VM group and rule per
+  site and kind (`<cluster>-pref-az2-vms`, `<cluster>-pin-az1-vms`). A VM that matches more than one entry stays
+  in the first one (must before should).
+- **Heartbeat datastores.** In a vMSC it is wise to name at least one datastore per site. Without any of the
+  heartbeat keys the script leaves the cluster setting as it is.
+- Rollback restores the previous HA/DRS values, admission control policy, heartbeat settings and APD settings
+  from the backup, and removes the site groups and rules the script created.
 
 Anti-affinity: an existing enabled VM-VM anti-affinity rule that already separates the same VMs (such as
 the one VCF creates for NSX) is kept; otherwise the script creates `<cluster>-aa-<name>`. Rollback removes
